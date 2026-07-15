@@ -22,6 +22,7 @@ from torch_geometric.utils import dense_to_sparse, subgraph
 from src.smart.layers import MLPLayer
 from src.smart.layers.attention_layer import AttentionLayer
 from src.smart.layers.fourier_embedding import FourierEmbedding, MLPEmbedding
+from src.smart.modules.scene_copula import SceneCopulaAdapter
 from src.smart.utils import (
     angle_between_2d_vectors,
     sample_next_token_traj,
@@ -48,6 +49,7 @@ class SMARTAgentDecoder(nn.Module):
         dropout: float,
         hist_drop_prob: float,
         n_token_agent: int,
+        scene_copula: Optional[DictConfig] = None,
     ) -> None:
         super(SMARTAgentDecoder, self).__init__()
         self.hidden_dim = hidden_dim
@@ -145,6 +147,29 @@ class SMARTAgentDecoder(nn.Module):
             input_dim=hidden_dim, hidden_dim=hidden_dim, output_dim=n_token_agent
         )
         self.apply(weight_init)
+        self.scene_copula = None
+        if scene_copula is not None and scene_copula.get("enabled", False):
+            self.scene_copula = SceneCopulaAdapter(
+                hidden_dim=hidden_dim,
+                num_k=scene_copula.get("num_k", 8),
+                temperature=scene_copula.get("temperature", 1.0),
+                interaction_radius=scene_copula.get("interaction_radius", 30.0),
+                max_neighbors=scene_copula.get("max_neighbors", 32),
+                compatibility_hidden_dim=scene_copula.get(
+                    "compatibility_hidden_dim", 256
+                ),
+                score_bound=scene_copula.get("score_bound", 2.0),
+                pair_chunk_size=scene_copula.get("pair_chunk_size", 64),
+                loss_edge_chunk_size=scene_copula.get(
+                    "loss_edge_chunk_size", 2048
+                ),
+                ipf_tolerance=scene_copula.get("ipf_tolerance", 1e-6),
+                ipf_max_iterations=scene_copula.get("ipf_max_iterations", 100),
+                ipf_check_every=scene_copula.get("ipf_check_every", 10),
+                ipf_fallback_threshold=scene_copula.get(
+                    "ipf_fallback_threshold", 1e-5
+                ),
+            )
 
     def agent_token_embedding(
         self,
@@ -433,7 +458,7 @@ class SMARTAgentDecoder(nn.Module):
         # ! final mlp to get outputs
         next_token_logits = self.token_predict_head(feat_a)
 
-        return {
+        out_dict = {
             # action that goes from [(10->15), ..., (85->90)]
             "next_token_logits": next_token_logits[:, 1:-1],  # [n_agent, 16, n_token]
             "next_token_valid": tokenized_agent["valid_mask"][:, 1:-1],  # [n_agent, 16]
@@ -450,6 +475,37 @@ class SMARTAgentDecoder(nn.Module):
             "gt_head": tokenized_agent["gt_heading"],  # [n_agent, 18]
             "gt_valid": tokenized_agent["valid_mask"],  # [n_agent, 18]
         }
+        if self.scene_copula is not None:
+            vocabulary_embeddings = (
+                self.token_emb_veh(tokenized_agent["trajectory_token_veh"]),
+                self.token_emb_ped(tokenized_agent["trajectory_token_ped"]),
+                self.token_emb_cyc(tokenized_agent["trajectory_token_cyc"]),
+            )
+            pair_valid = (
+                tokenized_agent["valid_mask"][:, 1:-1]
+                & tokenized_agent["valid_mask"][:, 2:]
+            )
+            scene_copula_output = self.scene_copula.sequence_pair_loss(
+                hidden=feat_a[:, 1:-1],
+                logits=next_token_logits[:, 1:-1],
+                target_tokens=tokenized_agent["gt_idx"][:, 2:],
+                positions=tokenized_agent["sampled_pos"][:, 1:-1],
+                headings=tokenized_agent["sampled_heading"][:, 1:-1],
+                scene_batch=tokenized_agent["batch"],
+                valid=pair_valid,
+                agent_types=tokenized_agent["type"],
+                vocabulary_embeddings=vocabulary_embeddings,
+                train_mask=tokenized_agent.get("train_mask"),
+                num_scenes=tokenized_agent["num_graphs"],
+                max_agents_per_scene=tokenized_agent.get("max_agents_per_scene"),
+            )
+            out_dict.update(
+                {
+                    f"scene_copula_{key}": value
+                    for key, value in scene_copula_output.items()
+                }
+            )
+        return out_dict
 
     def inference(
         self,
@@ -500,6 +556,7 @@ class SMARTAgentDecoder(nn.Module):
         pred_valid = tokenized_agent["valid_mask"].clone()
         next_token_logits_list = []
         next_token_action_list = []
+        scene_copula_stats = []
         feat_a_t_dict = {}
         for t in range(n_step_future_2hz):  # 0 -> 15
             t_now = step_current_2hz - 1 + t  # 1 -> 16
@@ -623,20 +680,53 @@ class SMARTAgentDecoder(nn.Module):
             next_token_logits = self.token_predict_head(feat_a_now)
             next_token_logits_list.append(next_token_logits)  # [n_agent, n_token]
 
-            next_token_idx, next_token_traj_all = sample_next_token_traj(
-                token_traj=tokenized_agent["token_traj"],
-                token_traj_all=tokenized_agent["token_traj_all"],
-                sampling_scheme=sampling_scheme,
-                # ! for most-likely sampling
-                next_token_logits=next_token_logits,
-                # ! for nearest-pos sampling
-                pos_now=pos_a[:, t_now],  # [n_agent, 2]
-                head_now=head_a[:, t_now],  # [n_agent]
-                pos_next_gt=tokenized_agent["gt_pos_raw"][:, n_step],  # [n_agent, 2]
-                head_next_gt=tokenized_agent["gt_head_raw"][:, n_step],  # [n_agent]
-                valid_next_gt=tokenized_agent["gt_valid_raw"][:, n_step],  # [n_agent]
-                token_agent_shape=tokenized_agent["token_agent_shape"],  # [n_token, 2]
-            )  # next_token_idx: [n_agent], next_token_traj_all: [n_agent, 6, 4, 2]
+            if sampling_scheme.criterium == "scene_copula":
+                if self.scene_copula is None:
+                    raise ValueError(
+                        "scene_copula sampling requires model_config.scene_copula.enabled=true"
+                    )
+                if sampling_scheme.num_k != self.scene_copula.num_k:
+                    raise ValueError("sampling num_k must match the SceneCopula adapter")
+                if sampling_scheme.temp != self.scene_copula.temperature:
+                    raise ValueError("sampling temperature must match the SceneCopula adapter")
+                next_token_idx, copula_stats = self.scene_copula.sample(
+                    logits=next_token_logits,
+                    hidden=feat_a_now,
+                    positions=pos_a[:, t_now],
+                    headings=head_a[:, t_now],
+                    scene_batch=tokenized_agent["batch"],
+                    valid=pred_valid[:, t_now],
+                    agent_types=tokenized_agent["type"],
+                    vocabulary_embeddings=(
+                        agent_token_emb_veh,
+                        agent_token_emb_ped,
+                        agent_token_emb_cyc,
+                    ),
+                    num_scenes=tokenized_agent["num_graphs"],
+                    max_agents_per_scene=tokenized_agent.get(
+                        "max_agents_per_scene"
+                    ),
+                )
+                range_a = torch.arange(n_agent, device=next_token_idx.device)
+                next_token_traj_all = tokenized_agent["token_traj_all"][
+                    range_a, next_token_idx
+                ]
+                scene_copula_stats.append(copula_stats)
+            else:
+                next_token_idx, next_token_traj_all = sample_next_token_traj(
+                    token_traj=tokenized_agent["token_traj"],
+                    token_traj_all=tokenized_agent["token_traj_all"],
+                    sampling_scheme=sampling_scheme,
+                    # ! for most-likely sampling
+                    next_token_logits=next_token_logits,
+                    # ! for nearest-pos sampling
+                    pos_now=pos_a[:, t_now],  # [n_agent, 2]
+                    head_now=head_a[:, t_now],  # [n_agent]
+                    pos_next_gt=tokenized_agent["gt_pos_raw"][:, n_step],  # [n_agent, 2]
+                    head_next_gt=tokenized_agent["gt_head_raw"][:, n_step],  # [n_agent]
+                    valid_next_gt=tokenized_agent["gt_valid_raw"][:, n_step],  # [n_agent]
+                    token_agent_shape=tokenized_agent["token_agent_shape"],  # [n_token, 2]
+                )  # next_token_idx: [n_agent], next_token_traj_all: [n_agent, 6, 4, 2]
 
             diff_xy = next_token_traj_all[:, -1, 0] - next_token_traj_all[:, -1, 3]
             next_token_action_list.append(
@@ -743,4 +833,26 @@ class SMARTAgentDecoder(nn.Module):
             pred_z = tokenized_agent["gt_z_raw"].unsqueeze(1)  # [n_agent, 1]
             out_dict["pred_z_10hz"] = pred_z.expand(-1, pred_traj_10hz.shape[1])
 
+        if scene_copula_stats:
+            out_dict.update(self._aggregate_scene_copula_stats(scene_copula_stats))
+
         return out_dict
+
+    @staticmethod
+    def _aggregate_scene_copula_stats(scene_copula_stats):
+        count_names = (
+            "tail_sample_count",
+            "valid_sample_count",
+            "fallback_count",
+            "edge_count",
+        )
+        output = {
+            f"scene_copula_{name}": torch.stack(
+                [stats[name] for stats in scene_copula_stats]
+            ).sum()
+            for name in count_names
+        }
+        output["scene_copula_max_marginal_error"] = torch.stack(
+            [stats["max_marginal_error"] for stats in scene_copula_stats]
+        ).max()
+        return output

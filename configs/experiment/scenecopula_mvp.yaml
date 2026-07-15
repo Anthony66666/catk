@@ -1,0 +1,48 @@
+# @package _global_
+
+defaults:
+  - override /model: smart
+
+model:
+  model_config:
+    backbone_checkpoint_path: FROZEN_SMART_CHECKPOINT.ckpt
+    finetune: false
+    training_rollout_sampling:
+      criterium: topk_prob
+      num_k: -1
+      temp: 1.0
+    validation_rollout_sampling:
+      criterium: scene_copula
+      num_k: 8
+      temp: 1.0
+    decoder:
+      scene_copula:
+        enabled: true
+        train_adapter_only: true
+        num_k: 8
+        temperature: 1.0
+        interaction_radius: 30.0
+        max_neighbors: 32
+        compatibility_hidden_dim: 256
+        score_bound: 2.0
+        pair_chunk_size: 64
+        loss_edge_chunk_size: 2048
+        ipf_tolerance: 1.0e-6
+        ipf_max_iterations: 100
+        ipf_check_every: 10
+        ipf_fallback_threshold: 1.0e-5
+
+# Reserved for resuming a SceneCopula adapter run, not for loading the baseline.
+ckpt_path: null
+
+trainer:
+  limit_train_batches: 1.0
+  limit_val_batches: 0.1
+  check_val_every_n_epoch: 1
+  max_epochs: 64
+
+data:
+  train_batch_size: 10
+  val_batch_size: 10
+  test_batch_size: 10
+  num_workers: 10

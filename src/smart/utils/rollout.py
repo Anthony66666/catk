@@ -124,6 +124,18 @@ def sample_next_token_traj(
     range_a = torch.arange(next_token_logits.shape[0])
     next_token_logits = next_token_logits.detach()
 
+    if sampling_scheme.criterium == "topk_tail_prob":
+        # Keep the optional SceneCopula dependency out of utils package import time.
+        from src.smart.modules.scene_copula import sample_topk_tail_independent
+
+        next_token_idx, _, _ = sample_topk_tail_independent(
+            logits=next_token_logits,
+            num_k=sampling_scheme.num_k,
+            temperature=sampling_scheme.temp,
+        )
+        next_token_traj_all = token_traj_all[range_a, next_token_idx]
+        return next_token_idx, next_token_traj_all
+
     if (
         sampling_scheme.criterium == "topk_prob"
         or sampling_scheme.criterium == "topk_prob_sampled_with_dist"

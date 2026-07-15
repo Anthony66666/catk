@@ -155,6 +155,9 @@ class TokenProcessor(torch.nn.Module):
         # ! prepare output dict
         tokenized_agent = {
             "num_graphs": data.num_graphs,
+            "max_agents_per_scene": data["agent"].get(
+                "max_agents_per_scene", None
+            ),
             "type": data["agent"]["type"],
             "shape": data["agent"]["shape"],
             "ego_mask": data["agent"]["role"][:, 0],  # [n_agent]
@@ -167,6 +170,8 @@ class TokenProcessor(torch.nn.Module):
             "gt_head_raw": heading[:, self.shift :: self.shift],  # [n_agent, n_step=18]
             "gt_valid_raw": valid[:, self.shift :: self.shift],  # [n_agent, n_step=18]
         }
+        if "train_mask" in data["agent"]:
+            tokenized_agent["train_mask"] = data["agent"]["train_mask"]
         # [n_token, 8]
         for k in ["veh", "ped", "cyc"]:
             tokenized_agent[f"trajectory_token_{k}"] = getattr(

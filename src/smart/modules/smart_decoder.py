@@ -40,8 +40,14 @@ class SMARTDecoder(nn.Module):
         dropout: float,
         hist_drop_prob: float,
         n_token_agent: int,
+        scene_copula: Optional[DictConfig] = None,
     ) -> None:
         super(SMARTDecoder, self).__init__()
+        self.scene_copula_adapter_only = bool(
+            scene_copula is not None
+            and scene_copula.get("enabled", False)
+            and scene_copula.get("train_adapter_only", False)
+        )
         self.map_encoder = SMARTMapDecoder(
             hidden_dim=hidden_dim,
             pl2pl_radius=pl2pl_radius,
@@ -65,7 +71,28 @@ class SMARTDecoder(nn.Module):
             dropout=dropout,
             hist_drop_prob=hist_drop_prob,
             n_token_agent=n_token_agent,
+            scene_copula=scene_copula,
         )
+
+    def configure_scene_copula_training(self) -> None:
+        if not self.scene_copula_adapter_only:
+            return
+        adapter = self.agent_encoder.scene_copula
+        if adapter is None:
+            raise RuntimeError("adapter-only training requires SceneCopula to be enabled")
+        for parameter in self.parameters():
+            parameter.requires_grad = False
+        for parameter in adapter.parameters():
+            parameter.requires_grad = True
+        self.train(self.training)
+
+    def train(self, mode: bool = True) -> "SMARTDecoder":
+        super().train(mode)
+        if self.scene_copula_adapter_only:
+            self.map_encoder.eval()
+            self.agent_encoder.eval()
+            self.agent_encoder.scene_copula.train(mode)
+        return self
 
     def forward(
         self, tokenized_map: Dict[str, Tensor], tokenized_agent: Dict[str, Tensor]
